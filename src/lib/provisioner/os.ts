@@ -43,6 +43,7 @@ export const AI_DEVELOPER_OS = "ubuntu-24-ai-developer";
 
 export const OS_OPTIONS: readonly OsOption[] = [
   { slug: "ubuntu-24.04", label: "Ubuntu 24.04 LTS", familia: "linux", disponible: true, minDiscoGb: 0 },
+  { slug: "ubuntu-26.04", label: "Ubuntu 26.04 LTS", familia: "linux", disponible: true, minDiscoGb: 0 },
   // La plantilla mide 16 GB; los planes AI empiezan en 60 GB.
   { slug: AI_DEVELOPER_OS, label: "Ubuntu 24.04 LTS · AI Developer (Claude Code + Codex)", familia: "linux", disponible: true, minDiscoGb: 16, exclusivo: true },
   { slug: "ubuntu-22.04", label: "Ubuntu 22.04 LTS", familia: "linux", disponible: true, minDiscoGb: 0 },
