@@ -52,6 +52,10 @@ export const OS_OPTIONS: readonly OsOption[] = [
   { slug: "rocky-9", label: "Rocky Linux 9", familia: "linux", disponible: true, minDiscoGb: 0 },
   { slug: "almalinux-9", label: "AlmaLinux 9", familia: "linux", disponible: true, minDiscoGb: 0 },
   { slug: "almalinux-8", label: "AlmaLinux 8", familia: "linux", disponible: true, minDiscoGb: 0 },
+  { slug: "fedora-44", label: "Fedora 44", familia: "linux", disponible: true, minDiscoGb: 0 },
+  // FreeBSD se aprovisiona igual que Linux (cloud-init + SSH), por eso comparte
+  // familia. El agente de métricas (agente.sh) no lo soporta.
+  { slug: "freebsd-14", label: "FreeBSD 14", familia: "linux", disponible: true, minDiscoGb: 0 },
   // Windows (BYOL: el cliente aporta su licencia). Oculto hasta que existan las
   // plantillas cloudbase-init en el nodo Proxmox; entonces pasar a disponible:true.
   // Win 11 exige 64 GB (MS) → no cabe en el plan Start (50 GB); mínimo Pro.
