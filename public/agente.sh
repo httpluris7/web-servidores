@@ -3,19 +3,24 @@
 # ViaHost monitoring agent — https://viahost.top
 #
 # Reports CPU, memory, disk, network and load from this machine to your ViaHost
-# control panel, so you can see them as graphs. It reads /proc, sends one small
-# JSON document per minute over HTTPS, and does nothing else: it opens no ports,
-# accepts no incoming connections and cannot be used to control this server.
+# control panel, so you can see them as graphs. It reads /proc (sysctl on
+# FreeBSD), sends one small JSON document per minute over HTTPS, and does
+# nothing else: it opens no ports, accepts no incoming connections and cannot
+# be used to control this server.
 #
 # Install:
 #   curl -fsSL https://viahost.top/agente.sh -o viahost-agent.sh
 #   sudo sh viahost-agent.sh --token YOUR_TOKEN
 #
+# On FreeBSD, which ships without curl:
+#   fetch -o viahost-agent.sh https://viahost.top/agente.sh
+#
 # Remove:
 #   sudo /usr/local/bin/viahost-agent --uninstall
 #
-# Requirements: Linux, /bin/sh, awk, and curl or wget. No packages are
-# installed and nothing is compiled.
+# Requirements: Linux or FreeBSD, /bin/sh, awk, and curl or wget (or, failing
+# both, the openssl command, which FreeBSD has in its base system). No packages
+# are installed and nothing is compiled.
 #
 # You are encouraged to read this file before running it. That is why the
 # install command downloads it first instead of piping it into a shell.
@@ -27,7 +32,7 @@ set -eu
 LC_ALL=C
 export LC_ALL
 
-AGENT_VERSION="1.0.0"
+AGENT_VERSION="1.1.0"
 
 DEFAULT_URL="https://viahost.top"
 DEFAULT_INTERVAL=60
@@ -39,6 +44,12 @@ STATE="$STATE_DIR/state"
 UNIT=/etc/systemd/system/viahost-agent.service
 RUN_USER=viahost-agent
 
+# FreeBSD has no /proc and no systemd: the readings come from sysctl and the
+# service is an rc.d script. Everything else is shared with Linux.
+KERNEL=$(uname -s 2>/dev/null || echo Linux)
+RCD=/usr/local/etc/rc.d/viahost_agent
+RCD_PID=/var/run/viahost_agent.pid
+
 say() { printf '%s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
@@ -49,6 +60,11 @@ die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 # Total and idle CPU jiffies since boot. Percentages only make sense as a
 # difference between two readings, which is what the state file is for.
 cpu_counters() {
+  if [ "$KERNEL" = FreeBSD ]; then
+    # kern.cp_time: user nice system interrupt idle.
+    sysctl -n kern.cp_time | awk '{ printf "%.0f %.0f", $1+$2+$3+$4+$5, $5 }'
+    return
+  fi
   awk '/^cpu /{ t=0; for (i=2; i<=NF; i++) t+=$i; printf "%.0f %.0f", t, $5+$6; exit }' /proc/stat
 }
 
@@ -56,6 +72,19 @@ cpu_counters() {
 # devices created by Docker, LXC and libvirt are skipped: counting them would
 # report container-to-container traffic as if it had crossed the network.
 net_counters() {
+  if [ "$KERNEL" = FreeBSD ]; then
+    # One <Link#N> row per interface carries its totals; the per-address rows
+    # below it would count the same bytes again. Fields are taken from the end
+    # because the address column is empty on some interfaces.
+    netstat -ibn 2>/dev/null | awk '
+      $3 ~ /^<Link#/ {
+        if ($1 ~ /^(lo|bridge|epair|tap|tun|wg|vnet|pflog|pfsync|enc|gif|gre|docker|veth|zt)/) next
+        rx += $(NF-4); tx += $(NF-1)
+      }
+      END { printf "%.0f %.0f", rx, tx }
+    '
+    return
+  fi
   awk '
     NR > 2 {
       gsub(/:/, " ")
@@ -73,6 +102,24 @@ net_counters() {
 # cache as used memory, so MemFree on a healthy server is always near zero and
 # would make every machine look like it is out of RAM.
 mem_values() {
+  if [ "$KERNEL" = FreeBSD ]; then
+    # Free and inactive pages are what the kernel can hand out straight away,
+    # the closest thing FreeBSD has to MemAvailable.
+    {
+      sysctl -n hw.physmem vm.stats.vm.v_page_size vm.stats.vm.v_free_count vm.stats.vm.v_inactive_count
+      swapinfo -k 2>/dev/null | awk 'NR > 1 && $1 != "Total" { t += $2; u += $3 } END { printf "%.0f %.0f\n", t, u }'
+    } | awk '
+      NR == 1 { phys = $1 } NR == 2 { page = $1 } NR == 3 { free = $1 } NR == 4 { inact = $1 }
+      NR == 5 { st = $1; su = $2 }
+      END {
+        used = phys - (free + inact) * page
+        if (used < 0) used = 0
+        swap = (st > 0) ? su * 100 / st : 0
+        printf "%.0f %.0f %.1f", used / 1048576, phys / 1048576, swap
+      }
+    '
+    return
+  fi
   awk '
     /^MemTotal:/     { mt = $2 }
     /^MemAvailable:/ { ma = $2 }
@@ -98,6 +145,11 @@ disk_values() {
 }
 
 load_values() {
+  if [ "$KERNEL" = FreeBSD ]; then
+    # vm.loadavg prints "{ 0.25 0.30 0.28 }".
+    sysctl -n vm.loadavg | awk '{ printf "%.2f", $2 }'
+    return
+  fi
   awk '{ printf "%.2f", $1 }' /proc/loadavg
 }
 
@@ -107,16 +159,30 @@ load_values() {
 # reports roughly one and a half times what `ps -e` shows and anyone comparing
 # the panel against their own terminal would think the number is made up.
 proc_count() {
+  if [ "$KERNEL" = FreeBSD ]; then
+    ps -ax -o pid= 2>/dev/null | awk 'END { printf "%d", NR }'
+    return
+  fi
   set -- /proc/[0-9]*
   # An unmatched glob stays literal; that would count as one.
   if [ "$1" = '/proc/[0-9]*' ]; then printf '0'; else printf '%d' "$#"; fi
 }
 
 uptime_value() {
+  if [ "$KERNEL" = FreeBSD ]; then
+    # kern.boottime prints "{ sec = 1798197776, usec = 909254 } Fri Dec 25 ...".
+    boot=$(sysctl -n kern.boottime | awk -F'[ ,]+' '{ print $4 }')
+    printf '%d' $(( $(date +%s) - ${boot:-0} ))
+    return
+  fi
   awk '{ printf "%.0f", $1 }' /proc/uptime
 }
 
 cpu_count() {
+  if [ "$KERNEL" = FreeBSD ]; then
+    sysctl -n hw.ncpu 2>/dev/null || printf '1'
+    return
+  fi
   awk '/^processor/ { n++ } END { printf "%d", (n ? n : 1) }' /proc/cpuinfo 2>/dev/null || printf '1'
 }
 
@@ -124,9 +190,9 @@ os_name() {
   if [ -r /etc/os-release ]; then
     # shellcheck disable=SC1091
     . /etc/os-release 2>/dev/null || true
-    printf '%s' "${PRETTY_NAME:-${NAME:-Linux}}"
+    printf '%s' "${PRETTY_NAME:-${NAME:-$KERNEL}}"
   else
-    printf 'Linux'
+    printf '%s' "$KERNEL"
   fi
 }
 
@@ -238,9 +304,42 @@ post() {
     else
       printf '000'
     fi
+  elif command -v openssl >/dev/null 2>&1; then
+    post_openssl "$body" "$endpoint"
   else
     printf '000'
   fi
+}
+
+# Last resort for machines with neither curl nor wget — a stock FreeBSD, whose
+# own `fetch` cannot send a request body. It speaks just enough HTTP over
+# `openssl s_client` to deliver the document and read the status line back. The
+# certificate is verified against the system trust store, as curl would do.
+post_openssl() {
+  case "$2" in
+    https://*) ;;
+    *) printf '000'; return 0 ;;
+  esac
+  rest=${2#https://}
+  hostport=${rest%%/*}
+  path=/${rest#*/}
+  host=${hostport%%:*}
+  port=443
+  case "$hostport" in *:*) port=${hostport##*:} ;; esac
+  len=$(printf '%s' "$1" | wc -c | tr -d ' ')
+  tmo=""
+  if command -v timeout >/dev/null 2>&1; then tmo="timeout 20"; fi
+  status=$(
+    printf 'POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nAuthorization: Bearer %s\r\nUser-Agent: viahost-agent/%s\r\nContent-Length: %s\r\nConnection: close\r\n\r\n%s' \
+      "$path" "$host" "$TOKEN" "$AGENT_VERSION" "$len" "$1" |
+      $tmo openssl s_client -quiet -verify_return_error -verify_hostname "$host" \
+        -servername "$host" -connect "$host:$port" 2>/dev/null |
+      awk 'NR == 1 { print $2; exit }'
+  ) || true
+  case "$status" in
+    [1-5][0-9][0-9]) printf '%s' "$status" ;;
+    *) printf '000' ;;
+  esac
 }
 
 # ---------------------------------------------------------------------------
@@ -252,9 +351,13 @@ require_root() {
 }
 
 # A dedicated account with no shell and no home. Everything the agent reads
-# (/proc, df /) is world readable, so there is no reason for it to be root.
+# (/proc or sysctl, df /) is world readable, so there is no reason for it to be root.
 create_user() {
   if id "$RUN_USER" >/dev/null 2>&1; then return 0; fi
+  if [ "$KERNEL" = FreeBSD ]; then
+    pw useradd "$RUN_USER" -d /nonexistent -s /usr/sbin/nologin -c "ViaHost monitoring agent" 2>/dev/null || return 1
+    return 0
+  fi
   if command -v useradd >/dev/null 2>&1; then
     useradd --system --no-create-home --shell /usr/sbin/nologin "$RUN_USER" 2>/dev/null ||
       useradd --system --no-create-home --shell /sbin/nologin "$RUN_USER" 2>/dev/null ||
@@ -304,13 +407,51 @@ WantedBy=multi-user.target
 UNITFILE
 }
 
+# FreeBSD: an rc.d script that keeps the loop alive through daemon(8), which
+# restarts it if it ever dies and drops privileges to the agent account.
+write_rcd() {
+  mkdir -p "$(dirname "$RCD")"
+  cat > "$RCD" <<RCDFILE
+#!/bin/sh
+#
+# PROVIDE: viahost_agent
+# REQUIRE: NETWORKING DAEMON
+# KEYWORD: shutdown
+#
+# ViaHost monitoring agent — https://viahost.top
+
+. /etc/rc.subr
+
+name=viahost_agent
+rcvar=viahost_agent_enable
+
+load_rc_config \$name
+: \${viahost_agent_enable:=NO}
+
+pidfile=$RCD_PID
+command=/usr/sbin/daemon
+command_args="-f -R 30 -P \${pidfile} -u $OWNER $BIN loop"
+
+run_rc_command "\$1"
+RCDFILE
+  chmod 555 "$RCD"
+}
+
 install_agent() {
   require_root
   [ -n "${TOKEN:-}" ] || die "missing --token. Copy it from your ViaHost panel."
-  [ -r /proc/stat ] || die "this does not look like Linux: /proc/stat is not readable."
+  case "$KERNEL" in
+    Linux)
+      [ -r /proc/stat ] || die "this does not look like Linux: /proc/stat is not readable." ;;
+    FreeBSD)
+      sysctl -n kern.cp_time >/dev/null 2>&1 || die "could not read kern.cp_time with sysctl." ;;
+    *)
+      die "unsupported system: $KERNEL. The agent runs on Linux and FreeBSD." ;;
+  esac
   command -v awk >/dev/null 2>&1 || die "awk is required and was not found."
-  if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
-    die "either curl or wget is required and neither was found."
+  if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1 &&
+     ! command -v openssl >/dev/null 2>&1; then
+    die "curl, wget or openssl is required and none was found."
   fi
 
   OWNER=root
@@ -326,8 +467,10 @@ install_agent() {
       cp "$0" "$BIN"
     elif command -v curl >/dev/null 2>&1; then
       curl -fsSL "$URL/agente.sh" -o "$BIN" || die "could not download the agent from $URL."
-    else
+    elif command -v wget >/dev/null 2>&1; then
       wget -qO "$BIN" "$URL/agente.sh" || die "could not download the agent from $URL."
+    else
+      fetch -qo "$BIN" "$URL/agente.sh" || die "could not download the agent from $URL."
     fi
   fi
   chmod 755 "$BIN"
@@ -359,7 +502,14 @@ CONFFILE
     *)           die "unexpected response from the panel (HTTP $code)." ;;
   esac
 
-  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  if [ "$KERNEL" = FreeBSD ]; then
+    write_rcd
+    sysrc viahost_agent_enable=YES >/dev/null
+    service viahost_agent restart >/dev/null 2>&1 ||
+      die "the service could not be started. Check: service viahost_agent status"
+    say "✓ Installed as an rc.d service, reporting every ${INTERVAL}s."
+    say "  Status:  service viahost_agent status"
+  elif command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     write_unit
     systemctl daemon-reload
     systemctl enable --now viahost-agent >/dev/null 2>&1 ||
@@ -386,6 +536,11 @@ CONFFILE
 uninstall_agent() {
   require_root
   say "▸ Removing the ViaHost agent"
+  if [ "$KERNEL" = FreeBSD ]; then
+    service viahost_agent stop >/dev/null 2>&1 || true
+    sysrc -x viahost_agent_enable >/dev/null 2>&1 || true
+    rm -f "$RCD" "$RCD_PID"
+  fi
   if command -v systemctl >/dev/null 2>&1; then
     systemctl disable --now viahost-agent >/dev/null 2>&1 || true
   fi
@@ -400,8 +555,12 @@ uninstall_agent() {
   done
   rm -f "$CONF"
   rm -rf "$STATE_DIR"
-  if id "$RUN_USER" >/dev/null 2>&1 && command -v userdel >/dev/null 2>&1; then
-    userdel "$RUN_USER" >/dev/null 2>&1 || true
+  if id "$RUN_USER" >/dev/null 2>&1; then
+    if [ "$KERNEL" = FreeBSD ]; then
+      pw userdel "$RUN_USER" >/dev/null 2>&1 || true
+    elif command -v userdel >/dev/null 2>&1; then
+      userdel "$RUN_USER" >/dev/null 2>&1 || true
+    fi
   fi
   rm -f "$BIN"
   say "✓ Removed. Nothing of the agent is left on this machine."
